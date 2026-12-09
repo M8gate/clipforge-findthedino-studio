@@ -1,0 +1,16 @@
+# ClipForge Studio: desktop vertical-video editing suite
+PySide6>=6.7
+numpy>=1.26
+opencv-python>=4.9
+python-dotenv>=1.0
+httpx>=0.27
+anthropic>=0.40
+openai>=1.50
+yt-dlp[default]
+faster-whisper>=1.0
+# CUDA libraries so faster-whisper can use an NVIDIA GPU (falls back to CPU without one)
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10
+# Publishing straight to YouTube from the Export tab
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
