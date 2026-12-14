@@ -166,6 +166,12 @@ class SoundsPage(QWidget):
         self.stop_btn = button("Stop", self._stop_play, icon_name="stop")
         self.save_btn = button("Save", self._save, "primary")
         self.rem_btn = button("Remove", self._remove, "danger", icon_name="trash")
+        self.restore_btn = button(
+            "Restore built-ins",
+            self._restore_builtins,
+            tip="Bring back the built-in sounds you removed",
+        )
+        self.restore_btn.hide()
         self.ai_btn = button(
             "Describe with AI",
             self._describe,
@@ -177,7 +183,7 @@ class SoundsPage(QWidget):
             hbox(self.title, None, self.play_btn, self.stop_btn),
             self.wave,
             f,
-            hbox(self.save_btn, self.rem_btn, None, self.ai_btn),
+            hbox(self.save_btn, self.rem_btn, None, self.restore_btn, self.ai_btn),
             self.note,
             label(
                 "Chart music gets copyright claims on every platform. For trending sounds, post without music and add "
@@ -235,6 +241,9 @@ class SoundsPage(QWidget):
                 found_current = True
         self.list.blockSignals(False)
         mine = [e for e in sounds if not e.get("builtin")]
+        gone = sfxlib.removed_builtins()
+        self.restore_btn.setVisible(bool(gone))
+        self.restore_btn.setText(f"Restore built-ins ({len(gone)})")
         self.count.setText(
             f"{len(mine)} of your own ({sum(e['kind'] == 'music' for e in mine)} music) · "
             f"{len(sounds) - len(mine)} built in"
@@ -273,7 +282,7 @@ class SoundsPage(QWidget):
             w.setEnabled(True)
         self.name.setEnabled(not e.get("builtin"))
         self.kind.setEnabled(not e.get("builtin"))
-        self.rem_btn.setEnabled(not e.get("builtin"))
+        self.rem_btn.setEnabled(True)
         set_combo(self.kind, e["kind"])
         self.desc.setPlainText(e.get("desc", ""))
         set_combo(self.mood, e.get("mood", ""))
@@ -323,18 +332,23 @@ class SoundsPage(QWidget):
         hub.library_changed.emit()
         hub.status.emit(f'Saved "{e["name"]}"')
 
+    def _restore_builtins(self) -> None:
+        n = sfxlib.restore_builtins()
+        self.refresh()
+        hub.library_changed.emit()
+        hub.status.emit(f"Restored {n} built-in sound(s)")
+
     def _remove(self) -> None:
         e = sfxlib.sound(self.current)
         if not e:
             return
-        if e.get("builtin"):
-            hub.status.emit("Built-in sounds can't be removed")
-            return
-        if QMessageBox.question(
-            self,
-            "Remove sound",
-            f'Remove "{e["name"]}" from the library? Its file is deleted from the app\'s folder (your original file is untouched).',
-        ) == QMessageBox.StandardButton.Yes:
+        ask = (
+            f'Remove the built-in sound "{e["name"]}"? It stays gone until you click Restore built-ins. '
+            "Styles and agents that ask for it will use one of your own sounds, or none."
+            if e.get("builtin")
+            else f'Remove "{e["name"]}" from the library? Its file is deleted from the app\'s folder (your original file is untouched).'
+        )
+        if QMessageBox.question(self, "Remove sound", ask) == QMessageBox.StandardButton.Yes:
             self.player.stop()
             self.player.setSource(QUrl())
             sfxlib.remove_sound(e["name"])

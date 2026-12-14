@@ -255,8 +255,38 @@ def _load() -> dict[str, dict[str, Any]]:
     return (store.read_json(INDEX, {}) or {}).get("sounds", {})
 
 
-def _save(sounds: dict[str, dict[str, Any]]) -> None:
-    store.write_json(INDEX, {"sounds": sounds})
+def _removed() -> set[str]:
+    """Built-in sounds the user removed (in the Sounds tab, or by deleting the file): never made again."""
+    return {str(n) for n in ((store.read_json(INDEX, {}) or {}).get("removed") or [])}
+
+
+def _save(sounds: dict[str, dict[str, Any]], removed: set[str] | None = None) -> None:
+    store.write_json(INDEX, {"sounds": sounds, "removed": sorted(_removed() if removed is None else removed)})
+
+
+def _builtin_file(name: str) -> Path | None:
+    if name in GENERATED:
+        return SFX_DIR / f"{name}.wav"
+    if name in GENERATED_MUSIC:
+        return MUSIC_DIR / f"{name}.wav"
+    return None
+
+
+def _note_deleted() -> set[str]:
+    """A built-in that was made before and whose file is gone was deleted by the user: it joins the removed
+    list instead of being re-made on every start. Returns the removed list."""
+    sounds, removed = _load(), _removed()
+    gone = set()
+    for name, e in sounds.items():
+        own = _builtin_file(name)
+        if e.get("builtin") and own is not None and not own.exists() and not Path(e["path"]).exists():
+            gone.add(name)
+    if gone:
+        for name in gone:
+            sounds.pop(name, None)
+        removed |= gone
+        _save(sounds, removed)
+    return removed
 
 
 def _slug(text: str, taken: set[str]) -> str:
@@ -267,21 +297,26 @@ def _slug(text: str, taken: set[str]) -> str:
     return name
 
 
-def ensure_music() -> None:
-    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-    for name, (src, _mood, _desc) in GENERATED_MUSIC.items():
-        f = MUSIC_DIR / f"{name}.wav"
-        if not f.exists():
-            run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", src, "-ar", "48000", "-ac", "2", str(f)])
+def ensure_music(skip: set[str] | None = None) -> None:
+    with _lock:
+        skip = _note_deleted() if skip is None else skip
+        MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+        for name, (src, _mood, _desc) in GENERATED_MUSIC.items():
+            f = MUSIC_DIR / f"{name}.wav"
+            if name not in skip and not f.exists():
+                run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", src, "-ar", "48000", "-ac", "2", str(f)])
 
 
-def ensure_sfx() -> None:
-    SFX_DIR.mkdir(parents=True, exist_ok=True)
-    for name, (src, _desc) in GENERATED.items():
-        f = SFX_DIR / f"{name}.wav"
-        if not f.exists():
-            run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", src, "-ar", "48000", "-ac", "2", str(f)])
-    ensure_music()
+def ensure_sfx(skip: set[str] | None = None) -> None:
+    """Make the built-in sounds that don't exist yet, except the ones the user removed."""
+    with _lock:
+        skip = _note_deleted() if skip is None else skip
+        SFX_DIR.mkdir(parents=True, exist_ok=True)
+        for name, (src, _desc) in GENERATED.items():
+            f = SFX_DIR / f"{name}.wav"
+            if name not in skip and not f.exists():
+                run([ffmpeg(), "-y", "-v", "error", "-f", "lavfi", "-i", src, "-ar", "48000", "-ac", "2", str(f)])
+        ensure_music(skip)
 
 
 def _entry(path: Path, kind: str, name: str, **more: Any) -> dict[str, Any]:
@@ -320,12 +355,22 @@ def sync(force: bool = False) -> dict[str, dict[str, Any]]:
     with _lock:
         if not force and _sync_cache is not None and _dir_sig() == _sync_sig:
             return _sync_cache
-        ensure_sfx()
+        removed = _note_deleted()
+        ensure_sfx(removed)
         sounds = _load()
         changed = False
+        builtin_names = set(GENERATED) | set(GENERATED_MUSIC)
         for name, e in list(sounds.items()):
             if not Path(e["path"]).exists():
                 sounds.pop(name)
+                changed = True
+                continue
+            own = _builtin_file(name)
+            if e.get("builtin") and (own is None or Path(e["path"]).name.lower() != own.name.lower()):
+                # A file of the user's that shares a built-in's name (click.mp3) is theirs, not the built-in.
+                sounds.pop(name)
+                slug = _slug(Path(e["path"]).stem, set(sounds) | builtin_names)
+                sounds[slug] = _entry(Path(e["path"]), e["kind"], slug)
                 changed = True
         known = {str(Path(e["path"])).lower() for e in sounds.values()}
         for folder, kind in ((SFX_DIR, "sfx"), (MUSIC_DIR, "music")):
@@ -333,22 +378,27 @@ def sync(force: bool = False) -> dict[str, dict[str, Any]]:
             for f in sorted(folder.iterdir()):
                 if f.suffix.lower() not in AUDIO_EXTS or str(f).lower() in known:
                     continue
-                if kind == "sfx" and f.stem in GENERATED:
+                own = _builtin_file(f.stem)
+                if own is not None and f.name.lower() != own.name.lower():
+                    own = None                  # same name as a built-in, but the user's own file
+                if own is not None and f.stem in removed:
+                    removed.discard(f.stem)     # the user put the built-in's file back by hand
+                if kind == "sfx" and own is not None and f.stem in GENERATED:
                     sounds[f.stem] = {"name": f.stem, "path": str(f), "kind": "sfx", "desc": GENERATED[f.stem][1],
                                       "mood": "", "dur": 0.0, "bpm": None, "energy": "", "volume": 0.7,
                                       "license": "made by this app", "builtin": True, "auto_desc": False, "added": store.now()}
-                elif kind == "music" and f.stem in GENERATED_MUSIC:
+                elif kind == "music" and own is not None and f.stem in GENERATED_MUSIC:
                     _src, mood, desc = GENERATED_MUSIC[f.stem]
                     sounds[f.stem] = {"name": f.stem, "path": str(f), "kind": "music", "desc": desc,
                                       "mood": mood, "dur": 8.0, "bpm": 90 if mood == "lofi" else 120,
                                       "energy": "low" if mood == "lofi" else "medium", "volume": 0.18,
                                       "license": "made by this app", "builtin": True, "auto_desc": False, "added": store.now()}
                 else:
-                    slug = _slug(f.stem, set(sounds))
+                    slug = _slug(f.stem, set(sounds) | builtin_names)
                     sounds[slug] = _entry(f, kind, slug)
                 changed = True
         if changed:
-            _save(sounds)
+            _save(sounds, removed)
         _sync_cache = sounds
         _sync_sig = _dir_sig()
         return sounds
@@ -419,12 +469,27 @@ def remove_sound(name: str) -> None:
         e = sounds.get(name)
         if not e:
             return
+        removed = _removed()
         if e.get("builtin"):
-            raise ValueError("Built-in sounds can't be removed")
+            removed.add(name)           # stays gone until "Restore built-ins"
         Path(e["path"]).unlink(missing_ok=True)
         sounds.pop(name)
-        _save(sounds)
+        _save(sounds, removed)
         invalidate_cache()
+
+
+def removed_builtins() -> list[str]:
+    return sorted(_removed() & (set(GENERATED) | set(GENERATED_MUSIC)))
+
+
+def restore_builtins() -> int:
+    """Bring back every built-in sound that was removed. Returns how many came back."""
+    with _lock:
+        n = len(removed_builtins())
+        _save(_load(), set())
+        invalidate_cache()
+        sync(force=True)
+        return n
 
 
 # ---------------------------------------------------------------- what the rest of the app asks for
@@ -436,12 +501,49 @@ def music_tracks() -> list[dict[str, Any]]:
     return [dict(e, title=e["name"]) for e in all_sounds() if e["kind"] == "music"]
 
 
+# A built-in the user removed -> words to look for in the names of their own sounds, best match first.
+_SWOOSH = ("woosh", "whoosh", "swoosh", "swish", "swipe", "sweep")
+_HIT = ("boom", "thud", "impact", "slam", "bass")
+_STAND_INS: dict[str, tuple[str, ...]] = {
+    "whoosh": _SWOOSH, "swish": _SWOOSH, "zoom_swoosh": (*_SWOOSH, "zoom"),
+    "boom": _HIT, "impact": ("impact", *_HIT), "vine_thud": ("vine", "thud", *_HIT), "bass_drop": ("bass", "drop", "boom"),
+    "pop": ("pop", "click", "tap", "blop", "bubble"), "click": ("click", "tap", "pop"), "tick": ("tick", "clock"),
+    "ding": ("ding", "bell", "chime", "ping"), "notify": ("notif", "bell", "ding", "ping", "message"),
+    "reveal_chime": ("chime", "ding", "bell", "sparkle", "magic"), "sparkle": ("sparkle", "magic", "shine", "chime"),
+    "shutter": ("shutter", "camera", "flash", "snap"), "record_scratch": ("scratch", "record"),
+    "glitch": ("glitch", "static", "error"), "riser": ("riser", "swell", "build"),
+    "time_up": ("buzzer", "alarm", "horn", "gong"), "countdown_beep": ("beep", "countdown"),
+    "dino_squeak": ("squeak", "chirp"), "fanfare": ("fanfare", "victory", "tada", "cheer"),
+}
+
+
+def is_removed(name: str) -> bool:
+    """True for a built-in sound the user removed."""
+    return name in _removed()
+
+
+def _stand_in(name: str, sounds: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """One of the user's own effects to play where a missing sound was asked for (whoosh -> their "Woosh.mp3")."""
+    mine = [e for e in sounds.values() if e["kind"] == "sfx" and not e.get("builtin")]
+    if not mine:
+        return None
+    for word in _STAND_INS.get(name, ()):
+        for e in sorted(mine, key=lambda e: e["name"]):
+            if word in f'{e["name"]} {Path(e["path"]).stem}'.lower():
+                return e
+    import difflib
+
+    close = difflib.get_close_matches(name, [e["name"] for e in mine], n=1, cutoff=0.8)
+    return next((e for e in mine if e["name"] == close[0]), None) if close else None
+
+
 def sound(name: str) -> dict[str, Any] | None:
     sounds = sync()
     if name in sounds:
         return sounds[name]
     low = re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_")
-    return next((e for k, e in sounds.items() if k == low or Path(e["path"]).stem.lower() == (name or "").lower()), None)
+    hit = next((e for k, e in sounds.items() if k == low or Path(e["path"]).stem.lower() == (name or "").lower()), None)
+    return hit or (_stand_in(low, sounds) if low else None)
 
 
 def sfx_path(name: str) -> Path | None:

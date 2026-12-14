@@ -335,7 +335,8 @@ def _resolve_sfx_name(
     used_names: set[str],
     sticky_map: dict[str, str],
 ) -> str:
-    if sfx_pack != "my_sfx" or not user_sfx:
+    # The user's own sounds are used for the "my_sfx" pack, and to stand in for a built-in they removed.
+    if not user_sfx or (sfx_pack != "my_sfx" and sfxlib.sound(cue) is not None):
         return cue
     if cue in _REPEAT_CUES and cue in sticky_map:
         return sticky_map[cue]
@@ -679,7 +680,7 @@ def build_spotdiff_sequence(
 
     # 4. Sound Design (gameshow built-ins, user's custom SFX pack, or none)
     if sfx_pack != "none":
-        user_sfx = _user_sfx_entries() if sfx_pack == "my_sfx" else []
+        user_sfx = _user_sfx_entries()
         used_sfx_names: set[str] = set()
         sticky_sfx: dict[str, str] = {}
 
@@ -1081,7 +1082,7 @@ def build_seekfind_sequence(
 
     # 4. Sound Design (gameshow built-ins, user's custom SFX pack, or none)
     if sfx_pack != "none":
-        user_sfx = _user_sfx_entries() if sfx_pack == "my_sfx" else []
+        user_sfx = _user_sfx_entries()
         used_sfx_names: set[str] = set()
         sticky_sfx: dict[str, str] = {}
 
@@ -1229,6 +1230,7 @@ def create_spotdiff_project(
     batch_rng = random.Random()
     mascot_cycle = _ShuffledCycle([k for k, _ in SF.MASCOTS if k != "custom"], batch_rng)
     theme_cycle = _ShuffledCycle(list(SD.THEMES.keys()), batch_rng)
+    diff_cycle = _ShuffledCycle(list(SD.DIFFICULTIES.keys()), batch_rng)
     scene_cycles: dict[tuple[str, ...], _ShuffledCycle] = {}
     used_music_paths: set[str] = set()
 
@@ -1237,6 +1239,8 @@ def create_spotdiff_project(
         mode = sp.get("mode", "procedural")
         count = max(1, min(6, int(sp.get("count", 3))))
         diff_lvl = sp.get("difficulty", difficulty)
+        if diff_lvl == "__random__":
+            diff_lvl = diff_cycle.next()
         cur_theme = sp.get("theme_id") or theme_id
         if cur_theme == "__random__":
             cur_theme = theme_cycle.next()

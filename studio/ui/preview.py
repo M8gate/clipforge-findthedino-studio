@@ -327,7 +327,16 @@ class Player(QObject):
         old = self._mix_path
         self._mix_sig, self._mix_path = sig, Path(path)
         self.audio.setSource(QUrl.fromLocalFile(path))
-        self.mix_state.emit("")
+        gone: list[str] = []
+        if self.ed is not None:
+            try:
+                with self.ed.lock:
+                    gone = export.missing_media(self.ed.project, self.ed.seq)
+            except Exception:  # noqa: BLE001 - a status hint must never break playback
+                gone = []
+        self.mix_state.emit(f"{len(gone)} sound file(s) missing" if gone else "")
+        if gone:
+            hub.status.emit("Left out of the mix (file deleted): " + ", ".join(gone[:5]))
         # Extract lightweight peak envelope for the live VU meter
         threading.Thread(target=self._load_mix_wave, args=(path, sig), daemon=True).start()
         if self.playing:

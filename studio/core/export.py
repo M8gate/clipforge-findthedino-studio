@@ -26,6 +26,8 @@ PLATFORMS: dict[str, dict[str, Any]] = {
                "tags_max": 6, "title_max": 150, "note": "Caption and buttons cover the bottom quarter and right edge."},
     "reels": {"name": "Instagram Reels", "max_len": 180, "fps": 30, "safe": {"top": 0.11, "bottom": 0.24, "right": 0.13, "left": 0.03},
               "tags_max": 8, "title_max": 125, "note": "Up to 3 minutes. The feed crops to 4:5: keep faces and text central."},
+    "facebook_reels": {"name": "Facebook Reels", "max_len": 90, "fps": 30, "safe": {"top": 0.11, "bottom": 0.25, "right": 0.14, "left": 0.03},
+                       "tags_max": 10, "title_max": 120, "note": "9:16 vertical MP4 up to 90s. Publishes directly to your Facebook Page Reels."},
 }
 RESOLUTIONS = {"1080p (1080x1920)": (1080, 1920), "720p draft (720x1280)": (720, 1280), "4K (2160x3840)": (2160, 3840)}
 
@@ -59,9 +61,35 @@ def _vol_expr(kfs: list[dict[str, Any]]) -> str:
     return f"if(lt(t,{kfs[0]['t']:.3f}),{kfs[0]['v']:.4f},{expr})"
 
 
+def _on_disk(path: str, seen: dict[str, bool]) -> bool:
+    if path not in seen:
+        try:
+            seen[path] = bool(path) and Path(path).is_file()
+        except OSError:
+            seen[path] = False
+    return seen[path]
+
+
+def missing_media(project: dict[str, Any], seq: dict[str, Any]) -> list[str]:
+    """Names of the sounds on this sequence whose file no longer exists (the mix leaves them out)."""
+    out: list[str] = []
+    seen: dict[str, bool] = {}
+    for tr in seq["tracks"]:
+        if tr["kind"] not in ("video", "audio"):
+            continue
+        for c in tr["clips"]:
+            m = project["media"].get(c.get("media", ""))
+            if m and m.get("has_audio") and not _on_disk(str(m.get("path") or ""), seen):
+                name = str(c.get("name") or m.get("name") or Path(str(m.get("path") or "?")).name)
+                if name not in out:
+                    out.append(name)
+    return out
+
+
 def audible_clips(project: dict[str, Any], seq: dict[str, Any]) -> list[dict[str, Any]]:
     has_solo = any(tr.get("solo") for tr in seq["tracks"] if tr["kind"] in ("video", "audio"))
     out = []
+    seen: dict[str, bool] = {}
     for tr in seq["tracks"]:
         if tr["kind"] not in ("video", "audio") or tr.get("muted"):
             continue
@@ -73,6 +101,8 @@ def audible_clips(project: dict[str, Any], seq: dict[str, Any]) -> list[dict[str
                 continue
             if float(c.get("volume", 1) or 0) <= 0 and not (c.get("kf") or {}).get("volume"):
                 continue
+            if not _on_disk(str(m.get("path") or ""), seen):
+                continue                # a deleted sound loses that sound, not the whole mix
             out.append({"clip": c, "media": m, "group": "voice" if c["type"] == "video" or c.get("role") == "voice"
                         else "duck" if c.get("duck") else "other"})
     return out
@@ -207,6 +237,9 @@ def build_audio(project: dict[str, Any], seq: dict[str, Any], out: Path, loudnor
             if proc.returncode == 0:
                 _FILTER_FLAG = flag
                 break
+            err = (proc.stderr or "").lower()
+            if "unrecognized option" not in err and "option not found" not in err:
+                break                   # a real failure: trying the other flag would only bury its message
         if proc is None or proc.returncode != 0 or not out.exists():
             raise RuntimeError(f"audio mix failed: {(proc.stderr if proc else '').strip()[-400:]}")
     finally:

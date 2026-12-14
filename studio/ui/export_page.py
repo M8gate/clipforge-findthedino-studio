@@ -1,4 +1,4 @@
-"""The Export page: render one edit or all of them to a folder, or publish them straight to YouTube."""
+"""The Export page: render one edit or all of them to a folder, or publish straight to YouTube Shorts & Facebook Reels."""
 from __future__ import annotations
 
 import copy
@@ -8,7 +8,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
-from PySide6.QtWidgets import (QFileDialog, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QProgressBar, QWidget)
 
 from .. import store
@@ -16,15 +16,113 @@ from ..config import DATA
 from ..core import export
 from ..core import model as M
 from ..core.compositor import Compositor, FrameSource
-from ..media import youtube
+from ..media import facebook, youtube
 from . import theme
 from .state import hub
-from .widgets import LogView, button, check, combo, hbox, label, panel, set_combo, vbox
+from .widgets import Form, LogView, button, check, combo, hbox, label, panel, scroll, set_combo, vbox
 
 RIGHTS = [("my own content", "own"), ("used with the creator's permission", "permission"), ("not cleared yet", "unknown")]
 
 # Approximate total bitrate (Mbps) used for live file-size estimates per quality tier at 1080p
 _EST_MBPS = {"draft": 4.0, "high": 9.5, "max": 18.0}
+
+
+class FacebookConnectDialog(QDialog):
+    """Connect a Facebook Page for direct Reels publishing via Meta Graph API."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Connect Facebook Page (Reels)")
+        self.resize(580, 380)
+        self._closed = False
+
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText("Paste Facebook Page Access Token (or User Token with pages_manage_posts)…")
+        self.show_tok = check("Show", lambda on: self.token_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password), value=False)
+
+        self.page_id_edit = QLineEdit()
+        self.page_id_edit.setPlaceholderText("Optional: numeric Facebook Page ID (only needed if auto-detect finds 0 Pages)")
+        self.app_id = QLineEdit()
+        self.app_id.setPlaceholderText("Optional: Meta App ID (upgrades to never-expiring Page token)")
+        self.app_secret = QLineEdit()
+        self.app_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.app_secret.setPlaceholderText("Optional: Meta App Secret")
+
+        f = Form(104)
+        f.row("Access token", self.token_edit, self.show_tok)
+        f.row("Page ID", self.page_id_edit)
+        f.row("App ID", self.app_id)
+        f.row("App Secret", self.app_secret)
+        f.end()
+
+        self.status_lbl = label("Stored locally in data/facebook/config.json — never shared anywhere else.", "muted", wrap=True)
+        self.open_btn = button("Open Meta Graph Explorer ↗", lambda: QDesktopServices.openUrl(QUrl(facebook.EXPLORER_URL)))
+        self.connect_btn = button("Connect Facebook Page", self._connect, "primary")
+        self.cancel_btn = button("Cancel", self.reject)
+
+        guide = label(
+            "<b>Quick setup (Meta Graph API):</b><br>"
+            "1. Open Meta Graph API Explorer, choose your Meta App &amp; your <b>Facebook Page</b>.<br>"
+            "2. Add permissions <code>pages_manage_posts</code> &amp; <code>pages_read_engagement</code> (plus <code>pages_show_list</code> for a User token) and click <b>Generate Access Token</b>.<br>"
+            "3. Paste the token below. Adding App ID + App Secret automatically exchanges a User token into a <b>never-expiring Page token</b>.",
+            "muted",
+            wrap=True,
+        )
+
+        self.setLayout(vbox(
+            label("Connect Facebook Page for Reels", "h2"),
+            guide,
+            hbox(self.open_btn, None),
+            f,
+            self.status_lbl,
+            hbox(None, self.cancel_btn, self.connect_btn, spacing=8),
+            spacing=10,
+            margins=(16, 14, 16, 14),
+        ))
+
+    def _connect(self) -> None:
+        tok = self.token_edit.text().strip()
+        pid = self.page_id_edit.text().strip()
+        aid = self.app_id.text().strip()
+        asec = self.app_secret.text().strip()
+        if not tok:
+            self.status_lbl.setText("Paste a Facebook Page or User Access Token first.")
+            return
+        self.connect_btn.setEnabled(False)
+        self.status_lbl.setText("Verifying token & fetching your Facebook Page(s)…")
+        res: dict[str, Any] = {}
+
+        def work(_log: Any) -> None:
+            res["st"] = facebook.connect_with_token(tok, aid, asec, page_id_hint=pid)
+
+        def done(job: dict[str, Any]) -> None:
+            if self._closed:
+                return
+            self.connect_btn.setEnabled(True)
+            if job["status"] == "done" and res.get("st"):
+                st = res["st"]
+                n_pages = len(st.get("pages") or [])
+                hub.status.emit(f'Connected Facebook Page "{st["page_name"]}" ({n_pages} page(s) available)')
+                self.accept()
+            else:
+                self.status_lbl.setText(f'<span style="color:{theme.BAD}">{job.get("error") or "Connection failed"}</span>')
+
+        if hub.run("facebook", work, done) is None:
+            self.connect_btn.setEnabled(True)
+
+    def closeEvent(self, e: Any) -> None:  # noqa: N802
+        self._closed = True
+        super().closeEvent(e)
+
+    def reject(self) -> None:
+        self._closed = True
+        super().reject()
+
+    def accept(self) -> None:
+        self._closed = True
+        super().accept()
 
 
 class ExportPage(QWidget):
@@ -53,8 +151,12 @@ class ExportPage(QWidget):
         self.dest = combo(
             [
                 ("Save to a folder on this PC", "folder"),
+                ("Publish to Facebook Reels (nothing is kept on this PC)", "facebook"),
+                ("Publish to Facebook Reels and keep a copy", "facebook_both"),
                 ("Publish to YouTube (nothing is kept on this PC)", "youtube"),
                 ("Publish to YouTube and keep a copy", "both"),
+                ("Publish to YouTube + Facebook Reels", "yt_fb"),
+                ("Publish to YouTube + Facebook Reels and keep a copy", "all"),
             ],
             lambda _v: self._layout(),
             s.get("export_dest", "folder"),
@@ -115,12 +217,59 @@ class ExportPage(QWidget):
                 self.yt_state,
                 hbox(self.yt_connect, self.yt_copy, self.yt_file, self.yt_off, None),
                 hbox(label("Visibility", "muted"), self.privacy, None),
-                hbox(self.rights, None),
-                self.rights_note,
                 self.shorts_tag,
             )
         )
-        for box, chars in ((self.privacy, 46), (self.rights, 40), (self.res, 22), (self.fps, 20), (self.quality, 18), (self.platform, 16)):
+        # ---- Facebook Reels
+        self.fb_state = label("", "", wrap=True)
+        self.fb_connect = button("Connect Facebook Page…", self._connect_fb, "primary")
+        self.fb_off = button("Disconnect", self._disconnect_fb)
+        self.fb_page_box = combo([], self._pick_fb_page)
+        self.fb_page_row = QWidget()
+        self.fb_page_row.setLayout(hbox(label("Page", "muted"), self.fb_page_box, None, margins=(0, 0, 0, 0)))
+        self.fb_publish_state = combo(
+            [
+                ("Publish immediately (Public Facebook Reel)", "PUBLISHED"),
+                ("Save as Draft (review in Meta Business Suite)", "DRAFT"),
+            ],
+            lambda v: store.save_settings({"facebook_state": v}),
+            s.get("facebook_state", "PUBLISHED"),
+        )
+        self.fb_gap = combo(
+            [
+                ("Back to back (looks automated to Meta)", 0),
+                ("2 minutes apart", 2),
+                ("5 minutes apart", 5),
+                ("10 minutes apart", 10),
+                ("20 minutes apart", 20),
+                ("30 minutes apart", 30),
+                ("1 hour apart", 60),
+            ],
+            lambda v: store.save_settings({"facebook_gap_min": v}),
+            s.get("facebook_gap_min", 10),
+        )
+        self.fb_gap.setToolTip(
+            "Leaves this much time between Reels posted to your Page, counted from the last one this app posted. "
+            "A burst of Reels seconds apart is what gets a new Meta app flagged as spam."
+        )
+        self.fb_reels_tag = check("Add #Reels and hashtags to the Facebook caption", value=True)
+        self.fb_row = QWidget()
+        self.fb_row.setLayout(
+            vbox(
+                label("Facebook Reels", "h2"),
+                self.fb_state,
+                hbox(self.fb_connect, self.fb_off, None),
+                self.fb_page_row,
+                hbox(label("Publish as", "muted"), self.fb_publish_state, None),
+                hbox(label("Space Reels", "muted"), self.fb_gap, None),
+                self.fb_reels_tag,
+            )
+        )
+        # ---- Shared publishing rights bar
+        self.rights_row = QWidget()
+        self.rights_row.setLayout(vbox(hbox(self.rights, None), self.rights_note, spacing=4, margins=(0, 0, 0, 0)))
+
+        for box, chars in ((self.privacy, 42), (self.fb_publish_state, 42), (self.rights, 38), (self.res, 22), (self.fps, 18), (self.quality, 18), (self.platform, 16)):
             box.setMinimumContentsLength(chars)
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
@@ -130,6 +279,7 @@ class ExportPage(QWidget):
         self.stop = button("Stop", self._stop, icon_name="stop")
         self.stop.setEnabled(False)
         self.view = button("Open on YouTube", self._view, tip="Open the selected edit's YouTube page")
+        self.view_fb = button("Open on Facebook", self._view_fb, tip="Open the selected edit's Facebook Reel")
         self.empty_note = label("No sequences with clips yet. Open a project in Edit first.", "muted", wrap=True)
         left = vbox(
             label("Export", "h1"),
@@ -147,11 +297,13 @@ class ExportPage(QWidget):
                 button("Only approved", self._approved),
                 None,
                 self.view,
+                self.view_fb,
             ),
             margins=(16, 16, 16, 16),
         )
         left.setStretch(3, 1)
-        right = vbox(
+        cfg_wrap = QWidget()
+        cfg_wrap.setLayout(vbox(
             label("Where to", "h2"),
             self.dest,
             hbox(label("For", "muted"), self.platform, label("Size", "muted"), self.res, None),
@@ -159,14 +311,25 @@ class ExportPage(QWidget):
             self.note,
             self.loud,
             self.folder_row,
+            self.fb_row,
             self.yt_row,
+            self.rights_row,
+            None,
+            spacing=8,
+            margins=(0, 0, 4, 0),
+        ))
+        cfg_scroll = scroll(cfg_wrap)
+        right = vbox(
+            cfg_scroll,
             hbox(self.go, self.stop, None),
             self.bar,
             self.state,
             self.log,
-            margins=(16, 16, 16, 16),
+            spacing=8,
+            margins=(16, 14, 16, 14),
         )
-        right.setStretch(right.count() - 1, 1)
+        right.setStretch(0, 3)
+        right.setStretch(4, 2)
         self.setLayout(hbox(panel(left), panel(right), spacing=10, margins=(10, 10, 10, 10)))
         self.layout().setStretch(0, 4)
         self.layout().setStretch(1, 5)
@@ -282,10 +445,12 @@ class ExportPage(QWidget):
                 j = s["meta"].get("judge") or {}
                 st = {"approved": "✓ approved", "rejected": "✕ rejected", "set_aside": "⚠ set aside"}.get(s["meta"].get("status"), "draft")
                 yt = s["meta"].get("youtube")
+                fb = s["meta"].get("facebook")
                 it = QListWidgetItem(
                     f"{(s['meta'].get('title') or s['name'])[:54]}   ·   {M.content_duration(s):.0f}s   ·   {st}"
                     + (f"   ·   Judge {j['score']:g}/10" if j.get("score") else "")
-                    + (f"   ·   ▶ on YouTube ({yt.get('privacy')})" if yt else "")
+                    + (f"   ·   ▶ YouTube ({yt.get('privacy')})" if yt else "")
+                    + (f"   ·   ▶ FB Reel ({fb.get('state')})" if fb else "")
                 )
                 it.setData(Qt.ItemDataRole.UserRole, s["id"])
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -303,10 +468,23 @@ class ExportPage(QWidget):
         self._update_preview_and_est()
 
     def _layout(self) -> None:
-        dest = self.dest.currentData()
-        self.folder_row.setVisible(dest in ("folder", "both"))
-        self.yt_row.setVisible(dest in ("youtube", "both"))
-        self.go.setText({"folder": "Export selected", "youtube": "Publish selected to YouTube", "both": "Publish and save selected"}[dest])
+        dest = self.dest.currentData() or "folder"
+        want_folder = dest in ("folder", "both", "facebook_both", "all")
+        want_yt = dest in ("youtube", "both", "yt_fb", "all")
+        want_fb = dest in ("facebook", "facebook_both", "yt_fb", "all")
+        self.folder_row.setVisible(want_folder)
+        self.yt_row.setVisible(want_yt)
+        self.fb_row.setVisible(want_fb)
+        self.rights_row.setVisible(want_yt or want_fb)
+        self.go.setText({
+            "folder": "Export selected",
+            "youtube": "Publish selected to YouTube",
+            "both": "Publish to YouTube & save",
+            "facebook": "Publish selected to Facebook Reels",
+            "facebook_both": "Publish to Facebook Reels & save",
+            "yt_fb": "Publish to YouTube + Facebook Reels",
+            "all": "Publish to Both & save",
+        }.get(dest, "Export selected"))
         st = youtube.status()
         if st["connected"]:
             self.yt_state.setText(f'<span style="color:{theme.GOOD}">Connected.</span> Uploads go to the channel of the Google account you signed in with.')
@@ -327,9 +505,37 @@ class ExportPage(QWidget):
         self.yt_copy.setVisible(bool(st["clipforge"]) and not st["connected"])
         self.yt_file.setVisible(not st["client_secret"])
         self.yt_off.setVisible(st["connected"])
+
+        fst = facebook.status()
+        if fst["connected"]:
+            perm_tag = " · never-expiring token" if fst.get("never_expiring") else ""
+            self.fb_state.setText(
+                f'<span style="color:{theme.GOOD}">Connected to {fst["page_name"]}</span> '
+                f'(Page ID {fst["page_id"]}{perm_tag}).'
+            )
+            pages = fst.get("pages") or []
+            self.fb_page_box.blockSignals(True)
+            self.fb_page_box.clear()
+            for pg in pages:
+                lbl = pg["name"] + (f" ({pg['category']})" if pg.get("category") else "")
+                self.fb_page_box.addItem(lbl, pg["id"])
+            idx_p = self.fb_page_box.findData(fst["page_id"])
+            if idx_p >= 0:
+                self.fb_page_box.setCurrentIndex(idx_p)
+            self.fb_page_box.blockSignals(False)
+            self.fb_page_row.setVisible(len(pages) > 1)
+        else:
+            self.fb_state.setText(
+                "Connect your Facebook Page via Meta Graph API (requires a Page Access Token with "
+                "<code>pages_manage_posts</code>). Click Connect Facebook Page for the 3-step guide."
+            )
+            self.fb_page_row.setVisible(False)
+        self.fb_connect.setText("Reconnect / Switch…" if fst["connected"] else "Connect Facebook Page…")
+        self.fb_off.setVisible(fst["connected"])
+
         ed = hub.editor
         cleared = bool(ed) and ed.project.get("source", {}).get("rights") in ("own", "permission")
-        if dest == "folder":
+        if not (want_yt or want_fb):
             self.rights_note.setText("")
         elif cleared:
             self.rights_note.setText(f'<span style="color:{theme.GOOD}">Cleared to publish.</span>')
@@ -340,6 +546,7 @@ class ExportPage(QWidget):
                 "draft freely, publish with permission). You can still save drafts to a folder.</span>"
             )
         self.view.setVisible(any((s["meta"].get("youtube") for s in ed.project["sequences"])) if ed else False)
+        self.view_fb.setVisible(any((s["meta"].get("facebook") for s in ed.project["sequences"])) if ed else False)
 
     def _set_rights(self, value: str) -> None:
         ed = hub.editor
@@ -386,6 +593,37 @@ class ExportPage(QWidget):
         pick = next((s for s in seqs if it and s["id"] == it.data(Qt.ItemDataRole.UserRole)), seqs[-1] if seqs else None)
         if pick:
             QDesktopServices.openUrl(QUrl(pick["meta"]["youtube"]["url"]))
+
+    def _view_fb(self) -> None:
+        ed = hub.editor
+        it = self.seqs.currentItem()
+        if not ed:
+            return
+        seqs = [s for s in ed.project["sequences"] if s["meta"].get("facebook")]
+        pick = next((s for s in seqs if it and s["id"] == it.data(Qt.ItemDataRole.UserRole)), seqs[-1] if seqs else None)
+        if pick:
+            QDesktopServices.openUrl(QUrl(pick["meta"]["facebook"]["url"]))
+
+    # ------------------------------------------------------------ Facebook Reels connection
+    def _connect_fb(self) -> None:
+        dlg = FacebookConnectDialog(self.window())
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._layout()
+
+    def _pick_fb_page(self, page_id: str) -> None:
+        if not page_id:
+            return
+        try:
+            st = facebook.select_page(page_id)
+            hub.status.emit(f'Switched Facebook Reels Page to "{st["page_name"]}"')
+        except Exception as e:  # noqa: BLE001
+            hub.status.emit(str(e))
+        self._layout()
+
+    def _disconnect_fb(self) -> None:
+        facebook.disconnect()
+        self._layout()
+        hub.status.emit("Disconnected Facebook Reels (token removed from this app)")
 
     # ------------------------------------------------------------ YouTube connection
     def _connect(self) -> None:
@@ -474,25 +712,56 @@ class ExportPage(QWidget):
         if not seqs:
             hub.status.emit("Tick at least one edit")
             return
-        dest = self.dest.currentData()
-        publish, keep = dest in ("youtube", "both"), dest in ("folder", "both")
+        dest = self.dest.currentData() or "folder"
+        pub_yt = dest in ("youtube", "both", "yt_fb", "all")
+        pub_fb = dest in ("facebook", "facebook_both", "yt_fb", "all")
+        keep = dest in ("folder", "both", "facebook_both", "all")
         privacy = self.privacy.currentData()
-        if publish:
+        fb_state = self.fb_publish_state.currentData() or "PUBLISHED"
+        fb_reels_tag = self.fb_reels_tag.isChecked()
+        fb_gap_min = int(self.fb_gap.currentData() or 0)
+        fb_gap_s = fb_gap_min * 60.0
+        if pub_yt or pub_fb:
             if project_snap.get("source", {}).get("rights") not in ("own", "permission"):
                 hub.status.emit("Publishing is locked: this project's footage is marked as not cleared")
                 self._layout()
                 return
-            if not youtube.status()["connected"]:
+            if pub_yt and not youtube.status()["connected"]:
                 hub.status.emit("Connect YouTube first")
                 return
-            again = [s for s in seqs if s["meta"].get("youtube")]
+            if pub_fb and not facebook.status()["connected"]:
+                hub.status.emit("Connect a Facebook Page first")
+                return
+            targets: list[str] = []
+            if pub_yt:
+                targets.append(f"YouTube ({privacy})")
+            if pub_fb:
+                fb_pg = facebook.status().get("page_name") or "Facebook Page"
+                targets.append(f"Facebook Reels · {fb_pg} ({fb_state.lower()})")
+            again_yt = [s for s in seqs if pub_yt and s["meta"].get("youtube")]
+            again_fb = [s for s in seqs if pub_fb and s["meta"].get("facebook")]
             if confirm:
+                notes: list[str] = []
+                if again_yt:
+                    notes.append(f"{len(again_yt)} already on YouTube (will upload again as new video(s)).")
+                if again_fb:
+                    notes.append(f"{len(again_fb)} already on Facebook Reels (will upload again as new Reel(s)).")
+                if pub_fb:
+                    wait_now = facebook.seconds_until_next(fb_gap_s)
+                    total_min = int(round((wait_now + fb_gap_s * (len(seqs) - 1)) / 60))
+                    if fb_gap_min and total_min >= 1:
+                        notes.append(
+                            f"Facebook Reels go out {fb_gap_min} min apart, so the last one posts in about {total_min} min. "
+                            "Keep the app open until then."
+                        )
+                    elif not fb_gap_min and len(seqs) > 1:
+                        notes.append("Facebook Reels will post back to back. Meta can flag that as automated posting.")
                 text = (
-                    f"Publish {len(seqs)} video(s) to YouTube as {privacy}?\n\n"
+                    f"Publish {len(seqs)} video(s) to {' + '.join(targets)}?\n\n"
                     + "\n".join("• " + (s["meta"].get("title") or s["name"])[:70] for s in seqs[:12])
-                    + (f"\n\n{len(again)} of these are already on YouTube and will be uploaded again as new videos." if again else "")
+                    + ("\n\n" + "\n".join(notes) if notes else "")
                 )
-                if QMessageBox.question(self, "Publish to YouTube", text) != QMessageBox.StandardButton.Yes:
+                if QMessageBox.question(self, "Publish videos", text) != QMessageBox.StandardButton.Yes:
                     return
         out_dir = Path(self.folder.text().strip() or store.load_settings()["export_dir"])
         platform = self.platform.currentData()
@@ -511,16 +780,24 @@ class ExportPage(QWidget):
         limit = export.PLATFORMS[platform]["max_len"]
         self.go.setEnabled(False)
         self.stop.setEnabled(True)
-        published: list[str] = []
+        published_yt: list[str] = []
+        published_fb: list[str] = []
 
         def work(log: Any) -> None:
-            if publish:
+            if pub_yt:
                 youtube.check()
+            fb_info: dict[str, Any] = {}
+            if pub_fb:
+                fb_info = facebook.check()
             for old in (DATA / "cache").glob("publish_*.mp4"):       # left behind by an upload that failed
                 try:
                     old.unlink()
                 except OSError:
                     pass
+            n_pub = int(pub_yt) + int(pub_fb)
+            render_share = 1.0 if n_pub == 0 else (0.65 if n_pub == 1 else 0.50)
+            up_share = (1.0 - render_share) / max(1, n_pub)
+
             for n, seq in enumerate(seqs, 1):
                 if cancel.is_set():
                     break
@@ -539,10 +816,14 @@ class ExportPage(QWidget):
                 dur = M.seq_duration(seq)
                 if dur > limit:
                     log(f'note: "{name}" is {dur:.0f}s, longer than {export.PLATFORMS[platform]["name"]} allows ({limit}s)')
+                if pub_fb and dur > 90:
+                    log(f'note: "{name}" is {dur:.0f}s — Facebook Reels usually caps at 90s')
                 sw, sh = seq["width"], seq["height"]
                 k2 = h / 1920 if sh >= sw else w / 1080
                 ow, oh = int(round(sw * k2 / 2)) * 2, int(round(sh * k2 / 2)) * 2
-                share = 0.7 if publish else 1.0
+                gone = export.missing_media(project_snap, seq)
+                if gone:
+                    log(f'note: left out of "{name}" because the file was deleted: {", ".join(gone[:6])}')
                 log(f"rendering {n}/{len(seqs)}: {name} ({ow}x{oh})")
                 try:
                     try:
@@ -555,7 +836,7 @@ class ExportPage(QWidget):
                             fps,
                             quality,
                             loud,
-                            progress=lambda f, m, n=n: self.progress.emit((n - 1 + f * share) / len(seqs), f"{n}/{len(seqs)} · {m}"),
+                            progress=lambda f, m, n=n: self.progress.emit((n - 1 + f * render_share) / len(seqs), f"{n}/{len(seqs)} · {m}"),
                             cancel=cancel,
                         )
                     except export.ExportCancelled:
@@ -570,34 +851,83 @@ class ExportPage(QWidget):
                             export.still_frame(project_snap, seq, min(1.0, dur / 3), out.with_suffix(".jpg"), ow, oh)
                         self._seq_meta_ready.emit(project_id, seq["id"], {"exported": str(out)})
                         log(f"saved {out}")
-                    if publish:
-                        desc = (seq["meta"].get("description") or "").strip()
-                        if credit and credit not in desc:
-                            desc = (desc + "\n\n" + credit).strip()
-                        if shorts_tag and sh > sw and dur <= 180 and "#shorts" not in desc.lower():
-                            desc = (desc + "\n\n#Shorts").strip()
+
+                    base_desc = (seq["meta"].get("description") or "").strip()
+                    if credit and credit not in base_desc:
+                        base_desc = (base_desc + "\n\n" + credit).strip()
+                    slot_base = render_share
+
+                    if pub_yt and not cancel.is_set():
+                        yt_desc = base_desc
+                        if shorts_tag and sh > sw and dur <= 180 and "#shorts" not in yt_desc.lower():
+                            yt_desc = (yt_desc + "\n\n#Shorts").strip()
                         log(f"uploading {n}/{len(seqs)} to YouTube as {privacy}: {title[:60]}")
                         try:
                             vid = youtube.upload(
                                 out,
                                 title,
-                                desc,
+                                yt_desc,
                                 list(seq["meta"].get("tags") or []),
                                 privacy,
                                 category,
-                                progress=lambda f, n=n: self.progress.emit(
-                                    (n - 1 + share + f * (1 - share)) / len(seqs),
-                                    f"{n}/{len(seqs)} · uploading {int(f * 100)}%",
+                                progress=lambda f, n=n, sb=slot_base: self.progress.emit(
+                                    (n - 1 + sb + f * up_share) / len(seqs),
+                                    f"{n}/{len(seqs)} · YouTube {int(f * 100)}%",
                                 ),
                                 cancel=cancel,
                             )
                         except youtube.UploadCancelled:
-                            log("upload stopped")
+                            log("YouTube upload stopped")
                             break
                         yt_meta = {"id": vid, "url": youtube.url(vid), "privacy": privacy, "at": store.now()}
                         self._seq_meta_ready.emit(project_id, seq["id"], {"youtube": yt_meta})
-                        published.append(youtube.url(vid))
-                        log(f"published: {youtube.url(vid)}")
+                        published_yt.append(youtube.url(vid))
+                        log(f"published to YouTube: {youtube.url(vid)}")
+                        slot_base += up_share
+
+                    if pub_fb and not cancel.is_set():
+                        wait = facebook.seconds_until_next(fb_gap_s)
+                        if wait > 1:
+                            log(f"waiting {int(wait // 60)}m {int(wait % 60):02d}s before the next Facebook Reel "
+                                f"(Reels are spaced {fb_gap_min} min apart)")
+                            while wait > 0 and not cancel.is_set():
+                                self.progress.emit(
+                                    (n - 1 + slot_base) / len(seqs),
+                                    f"{n}/{len(seqs)} · next Facebook Reel in {int(wait // 60)}:{int(wait % 60):02d}",
+                                )
+                                cancel.wait(min(1.0, wait))
+                                wait = facebook.seconds_until_next(fb_gap_s)
+                            if cancel.is_set():
+                                log("stopped while waiting to post")
+                                break
+                        log(f"uploading {n}/{len(seqs)} to Facebook Reels ({fb_state.lower()}): {title[:60]}")
+                        try:
+                            fid = facebook.upload(
+                                out,
+                                title,
+                                base_desc,
+                                list(seq["meta"].get("tags") or []),
+                                state=fb_state,
+                                add_reels_tag=fb_reels_tag,
+                                progress=lambda f, n=n, sb=slot_base: self.progress.emit(
+                                    (n - 1 + sb + f * up_share) / len(seqs),
+                                    f"{n}/{len(seqs)} · Facebook Reels {int(f * 100)}%",
+                                ),
+                                cancel=cancel,
+                            )
+                        except facebook.UploadCancelled:
+                            log("Facebook Reels upload stopped")
+                            break
+                        fb_meta = {
+                            "id": fid,
+                            "url": facebook.url(fid),
+                            "state": fb_state,
+                            "page": fb_info.get("page_name") or "",
+                            "at": store.now(),
+                        }
+                        self._seq_meta_ready.emit(project_id, seq["id"], {"facebook": fb_meta})
+                        published_fb.append(facebook.url(fid))
+                        log(f"published to Facebook Reels: {facebook.url(fid)}")
                 finally:
                     if not keep:
                         try:
@@ -610,7 +940,12 @@ class ExportPage(QWidget):
             self.stop.setEnabled(False)
             ok = job["status"] == "done" and not cancel.is_set()
             self.bar.setValue(1000 if ok else 0)
-            what = f"Published {len(published)} video(s) to YouTube" if publish else "Export finished"
+            parts: list[str] = []
+            if pub_yt:
+                parts.append(f"{len(published_yt)} to YouTube")
+            if pub_fb:
+                parts.append(f"{len(published_fb)} to Facebook Reels")
+            what = ("Published " + " & ".join(parts)) if parts else "Export finished"
             self.state.setText(what if job["status"] == "done" else f"Stopped: {job.get('error')}")
             hub.status.emit(what if job["status"] == "done" else f"Stopped: {job.get('error')}")
             self.refresh()

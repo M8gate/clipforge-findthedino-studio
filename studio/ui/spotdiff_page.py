@@ -273,7 +273,7 @@ class SpotDiffPage(QWidget):
         self.random_batch_btn = button(
             "🎲 Random Batch (5×)",
             self._apply_random_batch,
-            tip="Set Random Dino + Random World + 5-Short batch (click again to re-roll preview)",
+            tip="Set Random Dino + Random World + Random Difficulty + 5-Short batch (click again to re-roll preview)",
         )
         self.seek_chips_wrap = QWidget()
         self.seek_chips_lay = FlowLayout(self.seek_chips_wrap, spacing=5)
@@ -355,10 +355,12 @@ class SpotDiffPage(QWidget):
             "arcade_midnight",
         )
         self.diff_box = combo(
-            [(v["label"], k) for k, v in SD.DIFFICULTIES.items()],
+            [("🎲 Random Difficulty (Each Short)", "__random__")] + [(v["label"], k) for k, v in SD.DIFFICULTIES.items()],
             self._on_diff_changed,
             "medium",
         )
+        self.diff_dice_btn = button("🎲", self._roll_surprise_difficulty, tip="Roll a random difficulty immediately in the live preview")
+        self.diff_dice_btn.setFixedWidth(34)
         self.num_diffs = QSpinBox()
         self.num_diffs.setRange(1, 5)
         self.num_diffs.setValue(3)
@@ -397,7 +399,7 @@ class SpotDiffPage(QWidget):
 
         cfg_form = Form(108)
         cfg_form.row("Visual theme", self.theme_box)
-        cfg_form.row("Difficulty", self.diff_box, label("Diffs", "muted"), self.num_diffs)
+        cfg_form.row("Difficulty", self.diff_box, self.diff_dice_btn, label("Diffs", "muted"), self.num_diffs)
         cfg_form.row("Timer / Reveal", self.countdown, label("per diff", "muted"), self.reveal_step)
         cfg_form.row("Music / SFX", self.music_mood, self.sfx_pack_box)
         cfg_form.add(self.with_voice)
@@ -665,6 +667,12 @@ class SpotDiffPage(QWidget):
                 self.seek_scene_box.setCurrentIndex(idx_s)
             self.seek_scene_box.blockSignals(False)
 
+            self.diff_box.blockSignals(True)
+            idx_d = self.diff_box.findData("__random__")
+            if idx_d >= 0:
+                self.diff_box.setCurrentIndex(idx_d)
+            self.diff_box.blockSignals(False)
+
             if self.seek_batch.value() < 5:
                 self.seek_batch.setValue(5)
 
@@ -672,7 +680,7 @@ class SpotDiffPage(QWidget):
         self._sync_pin_ui()
         self._seed = random.randint(1000, 999999)
         self._schedule_preview()
-        hub.status.emit(f"Random Batch ready: {self.seek_batch.value()}× unique Dinos & Worlds")
+        hub.status.emit(f"Random Batch ready: {self.seek_batch.value()}× unique Dinos, Worlds & Difficulties")
 
     def _fill_voices(self) -> None:
         engine = self.voice_engine.currentData() or "windows"
@@ -765,11 +773,33 @@ class SpotDiffPage(QWidget):
 
         hub.run("narrator", lambda log: made.__setitem__("voice", localvoice.add_voice(path, name.strip(), log)), done)
 
-    def _on_diff_changed(self, diff_key: str) -> None:
-        rec = SD.DIFFICULTIES.get(diff_key, {}).get("countdown", 8)
+    def _roll_surprise_difficulty(self) -> None:
+        """Roll a random concrete difficulty and update the timer & live preview immediately."""
+        pool = list(SD.DIFFICULTIES.keys())
+        if not pool:
+            return
+        cur = self.diff_box.currentData()
+        choices = [k for k in pool if k != cur] or pool
+        picked = random.choice(choices)
+        idx = self.diff_box.findData(picked)
+        if idx >= 0:
+            self.diff_box.blockSignals(True)
+            self.diff_box.setCurrentIndex(idx)
+            self.diff_box.blockSignals(False)
+        rec = SD.DIFFICULTIES.get(picked, {}).get("countdown", 8)
         self.countdown.blockSignals(True)
         self.countdown.setValue(int(rec))
         self.countdown.blockSignals(False)
+        self._seed = random.randint(1000, 999999)
+        self._schedule_preview()
+        hub.status.emit(f"Rolled difficulty: {SD.DIFFICULTIES[picked]['label']} ({rec}s timer)")
+
+    def _on_diff_changed(self, diff_key: str) -> None:
+        if diff_key in SD.DIFFICULTIES:
+            rec = SD.DIFFICULTIES[diff_key].get("countdown", 8)
+            self.countdown.blockSignals(True)
+            self.countdown.setValue(int(rec))
+            self.countdown.blockSignals(False)
         self._schedule_preview()
 
     def _populate_mascot_icons(self) -> None:
@@ -965,7 +995,12 @@ class SpotDiffPage(QWidget):
         if scene == "__all__":
             scene = SD.SCENES[0][0]
         count = self.num_diffs.value()
-        diff_lvl = self.diff_box.currentData()
+        raw_diff = self.diff_box.currentData() or "medium"
+        if raw_diff == "__random__":
+            diff_pool = list(SD.DIFFICULTIES.keys()) or ["medium"]
+            diff_lvl = random.Random(seed ^ 0xD1FF).choice(diff_pool)
+        else:
+            diff_lvl = str(raw_diff)
         raw_theme_id = self.theme_box.currentData() or "arcade_midnight"
         if raw_theme_id == "__random__":
             theme_pool = list(SD.THEMES.keys()) or ["arcade_midnight"]
@@ -978,7 +1013,7 @@ class SpotDiffPage(QWidget):
         photo0 = self._photos[0] if self._photos else ""
         mut_mode = self.mut_mode_box.currentData() or "add_delete"
         pa, pb = self._pair_a, self._pair_b
-        is_random_roll = (raw_mascot_id == "__random__") or (raw_seek_scene == "__random__")
+        is_random_roll = (raw_mascot_id == "__random__") or (raw_seek_scene == "__random__") or (raw_diff == "__random__")
         out_dir = self._preview_tmp / f"p_{gen}"
         cache_key = (
             mode_idx, seek_scene, mascot_id, is_random_roll, custom_char, seek_photo0, scene, count,
@@ -1034,12 +1069,13 @@ class SpotDiffPage(QWidget):
                             else dict(SF.SEEK_SCENES).get(seek_scene, puzzle.get("scene_name") or seek_scene)
                         )
                         roll_prefix = "🎲 " if is_random_roll else ""
+                        diff_tag = f" · {SD.DIFFICULTIES.get(diff_lvl, {}).get('label', diff_lvl)}" if raw_diff == "__random__" else ""
                         diffs_out = [{
                             "index": 1,
                             "u": puzzle["u"],
                             "v": puzzle["v"],
                             "desc": (
-                                f"{roll_prefix}{puzzle['mascot_name']} · {world_label} · "
+                                f"{roll_prefix}{puzzle['mascot_name']} · {world_label}{diff_tag} · "
                                 f"{'peeking out' if puzzle['peek'] else 'standing'} "
                                 f"({puzzle['zoom']['zoom']}x zoom reveal{pin_tag})"
                             ),

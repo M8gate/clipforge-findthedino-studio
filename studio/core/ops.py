@@ -1497,6 +1497,9 @@ class Editor:
           "A sound that builds should END on the moment it leads to; a hit should START on it.", sound="string",
           at="number: timeline seconds", volume="number?: 0-1.5, default the sound's own level")
     def add_sfx(self, sound: str, at: float, volume: float | None = None, auto: str = "") -> str:
+        if sfxlib.sound(sound) is None and sfxlib.is_removed(sound):
+            # The user deleted this built-in and has nothing like it: leave the moment silent, don't fail the edit.
+            return f"skipped {sound}: that built-in sound was removed and none of your own sounds stands in for it"
         mid, e = self._sfx_media(sound)
         m = self.media(mid)
         at = max(0.0, float(at))
@@ -1822,7 +1825,7 @@ class Editor:
                 for sn in sents:
                     if sn["s"] >= nxt and total - sn["s"] > 1.0:
                         self.add_fx("punch", sn["s"], min(1.3, max(0.6, sn["e"] - sn["s"])), pace["punch_amount"], auto=style)
-                        if sounds.get("punch"):
+                        if sounds.get("punch") and sfxlib.sound(sounds["punch"]):
                             self.add_sfx(sounds["punch"], max(0.0, sn["s"] - 0.12), 0.5, auto=style)
                         nxt = sn["s"] + pace["punch_every"]
             if auto_fx and sounds.get("emphasis"):
@@ -1839,7 +1842,7 @@ class Editor:
                 spans = [s for s in sents if s["e"] - s["s"] >= 2.2] or ([{"s": 0.0, "e": total}] if total > 2 else [])
                 for sn in spans[::2]:
                     self.add_fx("slow_zoom", sn["s"], sn["e"] - sn["s"], 1.1, auto=style)
-            if sounds.get("hook") and total > 1:
+            if sounds.get("hook") and sfxlib.sound(sounds["hook"]) and total > 1:
                 self.add_sfx(sounds["hook"], 0.0, 0.6, auto=style)
             ex = preset.get("extras") or {}
             if ex.get("progress_bar"):
